@@ -1,0 +1,121 @@
+name: Arch Linux package build
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Operation
+        type: choice
+        options:
+          - initialize-registry
+          - prepare-image
+          - build
+        default: initialize-registry
+      stage_minutes:
+        description: Build budget per stage (30–330 minutes)
+        type: string
+        default: '330'
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    environment:
+      name: package-build
+      deployment: false
+    outputs:
+      image: ${{ steps.prepare.outputs.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Prepare build environment
+        id: prepare
+        env:
+          GHCR_PACKAGE: ${{ secrets.GHCR_PACKAGE }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          STAGE_MINUTES: ${{ inputs.stage_minutes }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          SOURCE_BRANCH: ${{ secrets.SOURCE_BRANCH }}
+        run: bash .github/ci/prepare.sh
+
+  build-1:
+    needs: prepare
+    if: inputs.mode == 'build'
+    runs-on: ubuntu-latest
+    environment:
+      name: package-build
+      deployment: false
+    env:
+      IMAGE_TAG: ${{ needs.prepare.outputs.image }}
+      CHECKPOINT_TAG: ''
+      STAGE: '1'
+      STAGE_MINUTES: ${{ inputs.stage_minutes }}
+      PACKAGE_READY: 'false'
+    outputs:
+      checkpoint: ${{ steps.stage.outputs.checkpoint }}
+      package: ${{ steps.stage.outputs.package }}
+    steps: &build_steps
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: env.PACKAGE_READY != 'true'
+        with:
+          persist-credentials: false
+      - name: Compile or resume
+        if: env.PACKAGE_READY != 'true'
+        id: stage
+        env:
+          GHCR_PACKAGE: ${{ secrets.GHCR_PACKAGE }}
+          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+        run: bash .github/ci/stage.sh
+
+  build-2:
+    needs: [prepare, build-1]
+    runs-on: ubuntu-latest
+    environment:
+      name: package-build
+      deployment: false
+    env:
+      IMAGE_TAG: ${{ needs.prepare.outputs.image }}
+      CHECKPOINT_TAG: ${{ needs.build-1.outputs.checkpoint }}
+      STAGE: '2'
+      STAGE_MINUTES: ${{ inputs.stage_minutes }}
+      PACKAGE_READY: ${{ needs.build-1.outputs.package != '' && 'true' || 'false' }}
+    outputs:
+      checkpoint: ${{ steps.stage.outputs.checkpoint }}
+      package: ${{ needs.build-1.outputs.package || steps.stage.outputs.package }}
+    steps: *build_steps
+
+  build-3:
+    needs: [prepare, build-2]
+    runs-on: ubuntu-latest
+    environment:
+      name: package-build
+      deployment: false
+    env:
+      IMAGE_TAG: ${{ needs.prepare.outputs.image }}
+      CHECKPOINT_TAG: ${{ needs.build-2.outputs.checkpoint }}
+      STAGE: '3'
+      STAGE_MINUTES: ${{ inputs.stage_minutes }}
+      PACKAGE_READY: ${{ needs.build-2.outputs.package != '' && 'true' || 'false' }}
+    outputs:
+      checkpoint: ${{ steps.stage.outputs.checkpoint }}
+      package: ${{ needs.build-2.outputs.package || steps.stage.outputs.package }}
+    steps: *build_steps
+
+  verify-package:
+    needs: build-3
+    runs-on: ubuntu-latest
+    env:
+      PACKAGE_READY: ${{ needs.build-3.outputs.package != '' }}
+    steps:
+      - name: Confirm build completion
+        run: |
+          if [[ $PACKAGE_READY != true ]]; then
+            echo '::error::The build did not finish within three stages.'
+            exit 1
+          fi
+          echo 'Package ready.'
